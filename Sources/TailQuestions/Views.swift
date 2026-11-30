@@ -550,11 +550,7 @@ struct MessageView: View {
                 ForEach(Array(MessageSegment.parse(text).enumerated()), id: \.offset) { _, seg in
                     switch seg {
                     case .prose(let t):
-                        Text(Self.markdown(t))
-                            .font(.system(size: 13.5))
-                            .lineSpacing(3)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ProseView(text: t)
                     case .code(let lang, let code):
                         CodeBlockView(language: lang, code: code)
                     }
@@ -563,10 +559,288 @@ struct MessageView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+}
 
-    private static func markdown(_ text: String) -> AttributedString {
+/// 인라인 마크다운(굵게, 기울임, `코드`, 링크)을 AttributedString으로.
+enum InlineMarkdown {
+    private static let zwsp: Character = "\u{200B}"
+
+    static func render(_ text: String) -> AttributedString {
         let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: opts)) ?? AttributedString(text)
+        guard var out = try? AttributedString(markdown: patchFlanking(text), options: opts) else {
+            return AttributedString(text)
+        }
+        // 파싱용으로 넣은 폭 없는 공백은 화면·복사에 남지 않게 지운다.
+        while let r = out.characters.firstIndex(of: zwsp) {
+            out.removeSubrange(r..<out.characters.index(after: r))
+        }
+        return out
+    }
+
+    /// CommonMark는 `**약속(규칙)**이`처럼 닫는 `**` 앞이 문장부호이고 뒤가 글자면
+    /// 강조로 보지 않는다. 띄어쓰기 없이 조사가 붙는 한국어에서 자주 깨지므로,
+    /// 그런 `**` 와 문장부호 사이에 폭 없는 공백을 넣어 강조로 인식되게 한다.
+    static func patchFlanking(_ text: String) -> String {
+        let chars = Array(text)
+        var out = ""
+        out.reserveCapacity(text.count + 8)
+        var i = 0
+        var inCode = 0   // 열린 `코드` 의 백틱 개수 (0이면 코드 밖)
+        while i < chars.count {
+            let c = chars[i]
+            if c == "`" {
+                var j = i
+                while j < chars.count && chars[j] == "`" { j += 1 }
+                let n = j - i
+                if inCode == 0 { inCode = n } else if inCode == n { inCode = 0 }
+                out.append(contentsOf: chars[i..<j]); i = j
+                continue
+            }
+            guard c == "*", inCode == 0 else { out.append(c); i += 1; continue }
+            var j = i
+            while j < chars.count && chars[j] == "*" { j += 1 }
+            let run = String(chars[i..<j])
+            guard run.count >= 2 else { out += run; i = j; continue }
+            let before: Character? = i > 0 ? chars[i - 1] : nil
+            let after: Character? = j < chars.count ? chars[j] : nil
+            func isPunct(_ ch: Character?) -> Bool {
+                guard let ch, ch != "*" else { return false }
+                return ch.unicodeScalars.allSatisfy { CharacterSet.punctuationCharacters.union(.symbols).contains($0) }
+            }
+            func isWord(_ ch: Character?) -> Bool {
+                guard let ch else { return false }
+                return !ch.isWhitespace && !isPunct(ch) && ch != "*"
+            }
+            if isPunct(before) && isWord(after) {
+                out.append(zwsp); out += run          // 닫는 쪽: `)**이`
+            } else if isWord(before) && isPunct(after) {
+                out += run; out.append(zwsp)          // 여는 쪽: `은**"인용`
+            } else {
+                out += run
+            }
+            i = j
+        }
+        return out
+    }
+}
+
+/// 코드 블록 바깥의 글: 제목, 목록, 인용, 표, 구분선, 문단으로 나눠 그린다.
+struct ProseView: View {
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(ProseBlock.parse(text).enumerated()), id: \.offset) { _, block in
+                blockView(block)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: ProseBlock) -> some View {
+        switch block {
+        case .paragraph(let t):
+            Text(InlineMarkdown.render(t))
+                .font(.system(size: 13.5))
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case .heading(let level, let t):
+            Text(InlineMarkdown.render(t))
+                .font(.system(size: level <= 1 ? 17 : level == 2 ? 15.5 : 14, weight: .bold))
+                .textSelection(.enabled)
+                .padding(.top, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case .list(let items):
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(item.marker)
+                            .font(.system(size: 13.5, weight: item.marker == "•" ? .bold : .regular).monospacedDigit())
+                            .foregroundStyle(Theme.secondary)
+                        Text(InlineMarkdown.render(item.text))
+                            .font(.system(size: 13.5))
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.leading, CGFloat(item.indent) * 16)
+                }
+            }
+        case .quote(let t):
+            Text(InlineMarkdown.render(t))
+                .font(.system(size: 13.5))
+                .lineSpacing(3)
+                .foregroundStyle(Theme.secondary)
+                .textSelection(.enabled)
+                .padding(.leading, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1.5).fill(Theme.border).frame(width: 3)
+                }
+        case .rule:
+            Divider().overlay(Theme.border).padding(.vertical, 2)
+        case .table(let header, let rows):
+            TableBlockView(header: header, rows: rows)
+        }
+    }
+}
+
+struct TableBlockView: View {
+    let header: [String]
+    let rows: [[String]]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow { cells(header, bold: true) }
+                    .background(Theme.sunken)
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    Divider().overlay(Theme.border).gridCellUnsizedAxes(.horizontal)
+                    GridRow { cells(row, bold: false) }
+                }
+            }
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    @ViewBuilder
+    private func cells(_ row: [String], bold: Bool) -> some View {
+        ForEach(0..<header.count, id: \.self) { i in
+            Text(InlineMarkdown.render(i < row.count ? row[i] : ""))
+                .font(.system(size: 12.5, weight: bold ? .semibold : .regular))
+                .textSelection(.enabled)
+                .frame(maxWidth: 260, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+        }
+    }
+}
+
+enum ProseBlock {
+    struct ListItem { let indent: Int; let marker: String; let text: String }
+
+    case paragraph(String)
+    case heading(level: Int, text: String)
+    case list([ListItem])
+    case quote(String)
+    case rule
+    case table(header: [String], rows: [[String]])
+
+    static func parse(_ text: String) -> [ProseBlock] {
+        let lines = text.components(separatedBy: "\n")
+        var blocks: [ProseBlock] = []
+        var para: [String] = []
+        var items: [ListItem] = []
+        var quote: [String] = []
+
+        func flush() {
+            if !para.isEmpty { blocks.append(.paragraph(para.joined(separator: "\n"))); para = [] }
+            if !items.isEmpty { blocks.append(.list(items)); items = [] }
+            if !quote.isEmpty { blocks.append(.quote(quote.joined(separator: "\n"))); quote = [] }
+        }
+
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            defer { i += 1 }
+
+            if trimmed.isEmpty { flush(); continue }
+
+            if let (level, t) = heading(trimmed) {
+                flush(); blocks.append(.heading(level: level, text: t)); continue
+            }
+            if isRule(trimmed) { flush(); blocks.append(.rule); continue }
+
+            if trimmed.hasPrefix("|"), i + 1 < lines.count, isTableSeparator(lines[i + 1]) {
+                flush()
+                let header = cells(trimmed)
+                var rows: [[String]] = []
+                var k = i + 2
+                while k < lines.count {
+                    let t = lines[k].trimmingCharacters(in: .whitespaces)
+                    guard t.hasPrefix("|") else { break }
+                    rows.append(cells(t)); k += 1
+                }
+                blocks.append(.table(header: header, rows: rows))
+                i = k - 1
+                continue
+            }
+
+            if trimmed.hasPrefix(">") {
+                if !para.isEmpty || !items.isEmpty { flush() }
+                var q = trimmed.dropFirst()
+                if q.hasPrefix(" ") { q = q.dropFirst() }
+                quote.append(String(q)); continue
+            }
+
+            if let item = listItem(line) {
+                if !para.isEmpty || !quote.isEmpty { flush() }
+                items.append(item); continue
+            }
+
+            // 목록 항목 아래로 이어지는 줄은 그 항목에 붙인다.
+            if !items.isEmpty, line.first == " " || line.first == "\t" {
+                let last = items.removeLast()
+                items.append(ListItem(indent: last.indent, marker: last.marker, text: last.text + "\n" + trimmed))
+                continue
+            }
+            if !items.isEmpty || !quote.isEmpty { flush() }
+            para.append(line)
+        }
+        flush()
+        return blocks
+    }
+
+    private static func heading(_ line: String) -> (Int, String)? {
+        let hashes = line.prefix { $0 == "#" }.count
+        guard (1...6).contains(hashes) else { return nil }
+        let rest = line.dropFirst(hashes)
+        guard rest.isEmpty || rest.first == " " else { return nil }
+        var t = rest.trimmingCharacters(in: .whitespaces)
+        while t.hasSuffix("#") { t.removeLast() }
+        return (hashes, t.trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func isRule(_ line: String) -> Bool {
+        let s = line.filter { $0 != " " }
+        guard s.count >= 3, let f = s.first, "-*_".contains(f) else { return false }
+        return s.allSatisfy { $0 == f }
+    }
+
+    private static func listItem(_ line: String) -> ListItem? {
+        let spaces = line.prefix { $0 == " " || $0 == "\t" }
+            .reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
+        let body = line.drop { $0 == " " || $0 == "\t" }
+        if let f = body.first, "-*+".contains(f), body.dropFirst().first == " " {
+            return ListItem(indent: spaces / 2, marker: "•", text: String(body.dropFirst(2)))
+        }
+        let digits = body.prefix { $0.isASCII && $0.isNumber }
+        if !digits.isEmpty, digits.count <= 3 {
+            let rest = body.dropFirst(digits.count)
+            if let d = rest.first, d == "." || d == ")", rest.dropFirst().first == " " {
+                return ListItem(indent: spaces / 2, marker: digits + ".", text: String(rest.dropFirst(2)))
+            }
+        }
+        return nil
+    }
+
+    private static func isTableSeparator(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard t.contains("-"), t.contains("|") || t.hasPrefix(":") || t.hasPrefix("-") else { return false }
+        return t.allSatisfy { "|-: ".contains($0) }
+    }
+
+    private static func cells(_ line: String) -> [String] {
+        var t = Substring(line.trimmingCharacters(in: .whitespaces))
+        if t.hasPrefix("|") { t = t.dropFirst() }
+        if t.hasSuffix("|") { t = t.dropLast() }
+        return t.split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
     }
 }
 
